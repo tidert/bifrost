@@ -826,7 +826,7 @@ func configureDialer(
 		case existingDialTimeout != nil && !bypassed:
 			// A bypassed target never takes this callback: it has no IP checks.
 			// Preserve dial-timeout behavior
-			conn, err = existingDialTimeout(addr, client.ReadTimeout)
+			conn, err = existingDialTimeout(addr, connectLimit(client.ReadTimeout))
 		default:
 			// resolve DNS ourselves, reject private IPs, then dial
 			// the IP literal directly — closes the DNS rebinding window that exists
@@ -837,9 +837,10 @@ func configureDialer(
 			}
 			// Bound DNS resolution with the same timeout that governs the TCP
 			resolveCtx := context.Background()
-			if client.ReadTimeout > 0 {
+			limit := connectLimit(client.ReadTimeout)
+			if limit > 0 {
 				var cancel context.CancelFunc
-				resolveCtx, cancel = context.WithTimeout(resolveCtx, client.ReadTimeout)
+				resolveCtx, cancel = context.WithTimeout(resolveCtx, limit)
 				defer cancel()
 			}
 			ips, resolveErr := lookupIP(resolveCtx, "ip", host)
@@ -847,7 +848,7 @@ func configureDialer(
 				return nil, resolveErr
 			}
 			dialer := &net.Dialer{
-				Timeout:         client.ReadTimeout,
+				Timeout:         limit,
 				KeepAliveConfig: keepAliveCfg,
 			}
 			var lastErr error
@@ -1271,7 +1272,7 @@ func namesProxy(proxyConfig *schemas.ProxyConfig) bool {
 // instance-metadata targets, no_proxy matches (errBypassProxy) and a client with no
 // proxy dialer at all connect directly with a plain dial.
 func directForLocalTargets(proxyDial fasthttp.DialFunc, timeout time.Duration) fasthttp.DialFunc {
-	dialer := &net.Dialer{Timeout: timeout}
+	dialer := &net.Dialer{Timeout: connectLimit(timeout)}
 	direct := func(addr string) (net.Conn, error) {
 		return dialer.Dial("tcp", addr)
 	}
