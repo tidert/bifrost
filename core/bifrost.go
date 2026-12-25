@@ -4483,52 +4483,22 @@ func (bifrost *Bifrost) UpdateProvider(providerKey schemas.ModelProvider) error 
 	for {
 		select {
 		case msg := <-oldPq.queue:
-			select {
-			case newPq.queue <- msg:
+			if bifrost.moveToQueue(msg, newPq) {
 				transferredCount++
-			default:
-				// newPq is full — cancel this message and all remaining in oldPq.
-				cancelMsg := func(r *ChannelMessage) {
-					// Cancelling instead of transferring: close its queue-wait span.
-					bifrost.endQueueWaitSpan(r)
-					prov, mod, _ := r.BifrostRequest.GetRequestFields()
-					select {
-					case r.Err <- schemas.BifrostError{
-						IsBifrostError: false,
-						Error:          &schemas.ErrorField{Message: "request failed during provider concurrency update: queue full"},
-						ExtraFields: schemas.BifrostErrorExtraFields{
-							RequestType:            r.RequestType,
-							Provider:               prov,
-							OriginalModelRequested: mod,
-						},
-					}:
-					case <-r.Context.Done():
-					}
-				}
-				cancelMsg(msg)
+			} else {
 				cancelledCount++
-				for {
-					select {
-					case r := <-oldPq.queue:
-						cancelMsg(r)
-						cancelledCount++
-					default:
-						goto transferComplete
-					}
-				}
 			}
+			continue
 		default:
-			// No more buffered messages
-			goto transferComplete
 		}
+		break
 	}
 
-transferComplete:
 	if transferredCount > 0 {
 		bifrost.logger.Info("transferred %d buffered requests to new queue for provider %s", transferredCount, providerKey)
 	}
 	if cancelledCount > 0 {
-		bifrost.logger.Warn("cancelled %d buffered requests during transfer for provider %s: new queue was full", cancelledCount, providerKey)
+		bifrost.logger.Warn("cancelled %d buffered requests during transfer for provider %s: their callers had gone or the new queue was closing", cancelledCount, providerKey)
 	}
 
 	// Step 6: Register cleanup before signalling the old queue. Otherwise
@@ -6627,51 +6597,15 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 	// Open the queue-wait span; the worker closes it when it dequeues the message.
 	startQueueWaitSpan(ctx, tracer, msg)
 
-	// If the queue is closing, check whether the provider was updated (new queue
-	// available) or removed. On update, transparently re-route to the new queue
-	// so in-flight producers don't get spurious errors. On removal, error out.
-	//
-	// Use a direct sync.Map lookup instead of getProviderQueue to avoid the
-	// lazy-creation path: getProviderQueue can resurrect a provider that was
-	// just removed by RemoveProvider if the account config still exists.
-	if pq.isClosing() {
-		var reroutedPq *ProviderQueue
-		if val, ok := bifrost.requestQueues.Load(provider); ok {
-			if candidate := val.(*ProviderQueue); candidate != pq && !candidate.isClosing() {
-				reroutedPq = candidate
-			}
-		}
-		if reroutedPq == nil {
-			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
-		}
-		pq = reroutedPq
-	}
-
-	// Use select with done channel to detect shutdown during send
-	select {
-	case pq.queue <- msg:
-		// Message was sent successfully
-	case <-pq.done:
+	switch bifrost.enqueueOrFollow(ctx, provider, pq, msg) {
+	case enqueued:
+	case queueClosed:
 		return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
-	case <-ctx.Done():
+	case callerGone:
 		return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 	default:
-		if bifrost.dropExcessRequests.Load() {
-			bifrost.logger.Warn("request dropped: queue is full, please increase the queue size or set dropExcessRequests to false")
-			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostQueueFullError())
-		}
-		// Re-check closing flag before blocking send (lock-free atomic check)
-		if pq.isClosing() {
-			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
-		}
-		select {
-		case pq.queue <- msg:
-			// Message was sent successfully
-		case <-pq.done:
-			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
-		case <-ctx.Done():
-			return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
-		}
+		bifrost.logger.Warn("request dropped: queue is full, please increase the queue size or set dropExcessRequests to false")
+		return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostQueueFullError())
 	}
 
 	var result *schemas.BifrostResponse
@@ -7022,51 +6956,15 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 	// Open the queue-wait span; the worker closes it when it dequeues the message.
 	startQueueWaitSpan(ctx, tracer, msg)
 
-	// If the queue is closing, check whether the provider was updated (new queue
-	// available) or removed. On update, transparently re-route to the new queue
-	// so in-flight producers don't get spurious errors. On removal, error out.
-	//
-	// Use a direct sync.Map lookup instead of getProviderQueue to avoid the
-	// lazy-creation path: getProviderQueue can resurrect a provider that was
-	// just removed by RemoveProvider if the account config still exists.
-	if pq.isClosing() {
-		var reroutedPq *ProviderQueue
-		if val, ok := bifrost.requestQueues.Load(provider); ok {
-			if candidate := val.(*ProviderQueue); candidate != pq && !candidate.isClosing() {
-				reroutedPq = candidate
-			}
-		}
-		if reroutedPq == nil {
-			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
-		}
-		pq = reroutedPq
-	}
-
-	// Use select with done channel to detect shutdown during send
-	select {
-	case pq.queue <- msg:
-		// Message was sent successfully
-	case <-pq.done:
+	switch bifrost.enqueueOrFollow(ctx, provider, pq, msg) {
+	case enqueued:
+	case queueClosed:
 		return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
-	case <-ctx.Done():
+	case callerGone:
 		return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
 	default:
-		if bifrost.dropExcessRequests.Load() {
-			bifrost.logger.Warn("request dropped: queue is full, please increase the queue size or set dropExcessRequests to false")
-			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostQueueFullError())
-		}
-		// Re-check closing flag before blocking send (lock-free atomic check)
-		if pq.isClosing() {
-			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
-		}
-		select {
-		case pq.queue <- msg:
-			// Message was sent successfully
-		case <-pq.done:
-			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
-		case <-ctx.Done():
-			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostCtxDoneError(ctx, "while waiting for queue space"))
-		}
+		bifrost.logger.Warn("request dropped: queue is full, please increase the queue size or set dropExcessRequests to false")
+		return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostQueueFullError())
 	}
 
 	onStream := func(stream chan *schemas.BifrostStreamChunk) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
@@ -8255,29 +8153,8 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			bifrost.endQueueWaitSpan(req)
 			schemas.RecordQueueWait(req.Context, time.Since(req.enqueuedAt))
 		case <-pq.done:
-			// Provider is shutting down. Drain any buffered requests and send
-			// back errors so callers are not left blocked on their response channel.
-			for {
-				select {
-				case r := <-pq.queue:
-					// Draining a still-open queue-wait span: close it before discarding.
-					bifrost.endQueueWaitSpan(r)
-					provKey, mod, _ := r.GetRequestFields()
-					bifrost.sendWorkerError(r, schemas.BifrostError{
-						IsBifrostError: false,
-						Error: &schemas.ErrorField{
-							Message: "provider is shutting down",
-						},
-						ExtraFields: schemas.BifrostErrorExtraFields{
-							RequestType:            r.RequestType,
-							Provider:               provKey,
-							OriginalModelRequested: mod,
-						},
-					})
-				default:
-					return
-				}
-			}
+			bifrost.drainClosedQueue(pq)
+			return
 		}
 
 		// "worker-setup" overhead phase: the dequeue field re-read, per-attempt
